@@ -1,0 +1,240 @@
+name: Build Custom APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Prepare and optimize web assets
+        run: |
+          mkdir -p www
+          cp index.html *.png *.webp *.jpg www/ 2>/dev/null || true
+          
+          pip install pillow
+          python3 << 'EOF'
+          import os
+          from PIL import Image
+
+          for f in os.listdir("www"):
+              p = os.path.join("www", f)
+              if f.lower().endswith((".png", ".webp")):
+                  img = Image.open(p)
+                  max_size = 512 if f == "icon.png" else 1280
+                  if max(img.width, img.height) > max_size:
+                      ratio = max_size / max(img.width, img.height)
+                      img = img.resize((int(img.width * ratio), int(img.height * ratio)), Image.Resampling.LANCZOS)
+                  if f.lower().endswith(".png") and f != "icon.png":
+                      new_p = os.path.splitext(p)[0] + ".jpg"
+                      img.convert("RGB").save(new_p, "JPEG", quality=82, optimize=True)
+                      os.remove(p)
+                      with open("www/index.html", "r", encoding="utf-8") as hf:
+                          html = hf.read()
+                      html = html.replace(f, os.path.basename(new_p))
+                      with open("www/index.html", "w", encoding="utf-8") as hf:
+                          hf.write(html)
+                  else:
+                      img.save(p, optimize=True, quality=82)
+          EOF
+          if [ -f "www/icon.png" ]; then cp www/icon.png icon.png; fi
+      - name: Install Capacitor & Plugins
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @jofr/capacitor-media-session@4
+          npx cap init "День Напрокат" "com.kilowatt.player" --web-dir=www
+          python3 << 'EOF'
+          import json
+          with open('capacitor.config.json', 'r', encoding='utf-8') as f:
+              cfg = json.load(f)
+          cfg['android'] = {'allowMixedContent': True}
+          cfg['server'] = {'androidScheme': 'http'}
+          with open('capacitor.config.json', 'w', encoding='utf-8') as f:
+              json.dump(cfg, f, indent=2)
+          EOF
+          npx cap add android
+
+      - name: Configure Android Permissions, Icons & Size Optimization
+        run: |
+          python3 << 'EOF'
+          import os, shutil
+          from PIL import Image
+
+          manifest_path = 'android/app/src/main/AndroidManifest.xml'
+          with open(manifest_path, 'r', encoding='utf-8') as f:
+              manifest = f.read()
+
+          perms = (
+              '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n'
+              '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n'
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n'
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n'
+              '<uses-permission android:name="android.permission.WAKE_LOCK" />\n'
+          )
+
+          manifest = manifest.replace('<application', perms + '<application', 1)
+          manifest = manifest.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          with open(manifest_path, 'w', encoding='utf-8') as f:
+              f.write(manifest)
+
+          gradle_path = 'android/app/build.gradle'
+          with open(gradle_path, 'r', encoding='utf-8') as f:
+              gradle = f.read()
+
+          abi_config = 'defaultConfig {\n    ndk {\n        abiFilters "arm64-v8a"\n    }\n'
+          gradle = gradle.replace('defaultConfig {', abi_config, 1)
+          with open(gradle_path, 'w', encoding='utf-8') as f:
+              f.write(gradle)
+
+          if os.path.exists('icon.png'):
+              src_icon = Image.open('icon.png').convert("RGBA")
+              canvas = Image.new("RGBA", (512, 512), (10, 6, 4, 255))
+              fitted = src_icon.resize((340, 340), Image.Resampling.LANCZOS)
+              canvas.paste(fitted, (86, 86), fitted)
+              canvas.save('icon_padded.png', "PNG")
+
+              res_dir = 'android/app/src/main/res'
+              for root, dirs, files in os.walk(res_dir):
+                  for file in files:
+                      if file.startswith('ic_launcher') and file.endswith('.png'):
+                          if 'foreground' in file:
+                              shutil.copy('icon_padded.png', os.path.join(root, file))
+                          else:
+                              shutil.copy('icon.png', os.path.join(root, file))
+          EOF
+      - name: Add Native MediaStore Scanner
+        run: |
+          python3 << 'EOF'
+          import glob, textwrap
+
+          java_code = textwrap.dedent("""\
+          package com.kilowatt.player;
+
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.webkit.JavascriptInterface;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.File;
+          import java.util.ArrayList;
+          import java.util.HashSet;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  requestAudioPerm();
+                  if (this.bridge != null && this.bridge.getWebView() != null) {
+                      this.bridge.getWebView().addJavascriptInterface(new AudioBridge(), "AndroidScanner");
+                  }
+              }
+
+              public class AudioBridge {
+                  @JavascriptInterface
+                  public String scanAllAudio(boolean askAllFiles) {
+                      JSONArray arr = new JSONArray();
+                      try {
+                          HashSet<String> seen = new HashSet<>();
+                          String perm = Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE;
+                          if (ContextCompat.checkSelfPermission(MainActivity.this, perm) != PackageManager.PERMISSION_GRANTED) {
+                              requestAudioPerm();
+                              return "NO_PERM";
+                          }
+                          Uri uri = Build.VERSION.SDK_INT >= 29 ? MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL) : MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                          String[] proj = { MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.BUCKET_DISPLAY_NAME, MediaStore.Audio.Media.DISPLAY_NAME, MediaStore.Audio.Media.ARTIST };
+                          try (Cursor c = getContentResolver().query(uri, proj, null, null, MediaStore.Audio.Media.DATE_ADDED + " DESC")) {
+                              if (c != null) {
+                                  while (c.moveToNext()) {
+                                      String data = c.getString(1);
+                                      if (data == null || seen.contains(data) || !isAudio(data)) continue;
+                                      File f = new File(data);
+                                      if (!f.exists() || f.length() < 50000) continue;
+                                      seen.add(data);
+                                      String disp = c.getString(3);
+                                      String rawTitle = c.getString(0);
+                                      String title = (rawTitle != null && !rawTitle.isEmpty() && !rawTitle.equals("<unknown>")) ? rawTitle : ((disp != null) ? disp.replaceAll("\\\\.[^.]+$", "") : "Без названия");
+                                      String rawArtist = c.getString(4);
+                                      String artist = (rawArtist != null && !rawArtist.isEmpty() && !rawArtist.equals("<unknown>")) ? rawArtist : (c.getString(2) != null ? c.getString(2) : "Музыка");
+                                      JSONObject o = new JSONObject();
+                                      o.put("title", title);
+                                      o.put("path", data);
+                                      o.put("folder", artist);
+                                      arr.put(o);
+                                  }
+                              }
+                          }
+                      } catch (Exception e) {
+                          return "[]";
+                      }
+                      return arr.toString();
+                  }
+              }
+
+              private boolean isAudio(String name) {
+                  String low = name.toLowerCase();
+                  return low.endsWith(".mp3") || low.endsWith(".flac") || low.endsWith(".wav") || low.endsWith(".m4a") || low.endsWith(".ogg") || low.endsWith(".aac") || low.endsWith(".opus");
+              }
+
+              private void requestAudioPerm() {
+                  try {
+                      ArrayList<String> perms = new ArrayList<>();
+                      String audioPerm = Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE;
+                      if (ContextCompat.checkSelfPermission(this, audioPerm) != PackageManager.PERMISSION_GRANTED) {
+                          perms.add(audioPerm);
+                      }
+                      if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          perms.add(Manifest.permission.POST_NOTIFICATIONS);
+                      }
+                      if (!perms.isEmpty()) {
+                          ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 101);
+                      }
+                  } catch (Exception ignored) {}
+              }
+          }
+          """)
+          for path in glob.glob('android/app/src/main/java/**/MainActivity.*', recursive=True):
+              if path.endswith('.java'):
+                  with open(path, 'w', encoding='utf-8') as f:
+                      f.write(java_code)
+          EOF
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Custom-Player-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
