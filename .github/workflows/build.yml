@@ -59,7 +59,8 @@ jobs:
         run: |
           npm init -y
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @jofr/capacitor-media-session@4
-          npx cap init "ВАЛЕРИЙ" "com.kilowatt.player" --web-dir=www
+          npx cap init "ВАЛЕРИЙ" "com.valeriy.poker" --web-dir=www
+          
           python3 << 'EOF'
           import json
           with open('capacitor.config.json', 'r', encoding='utf-8') as f:
