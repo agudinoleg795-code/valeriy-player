@@ -127,7 +127,8 @@ jobs:
           import glob, textwrap
 
           java_code = textwrap.dedent("""\
-          package com.kilowatt.player;
+          package com.valeriy.poker;
+          
 
           import android.Manifest;
           import android.content.pm.PackageManager;
